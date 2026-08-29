@@ -23,7 +23,7 @@ public final class FoliaLevelView extends PaperLevelView {
     @Override
     public CompletableFuture<@Nullable Void> saveAsync(final World world, final boolean flush) {
         final var saveFuture = foliaSupport.saveAsync(world, flush);
-        final var levelDataFuture = saveLevelDataAsync(world);
+        final var levelDataFuture = plugin.supplyGlobal(() -> saveLevelDataAsync(world));
         return CompletableFuture.allOf(saveFuture, levelDataFuture);
     }
 
