@@ -4,6 +4,7 @@ import net.kyori.adventure.key.Key;
 import net.kyori.adventure.key.KeyPattern;
 import net.thenextlvl.nbt.NBTInputStream;
 import net.thenextlvl.nbt.NBTOutputStream;
+import net.thenextlvl.nbt.tag.CompoundTag;
 import net.thenextlvl.worlds.Level;
 import net.thenextlvl.worlds.WorldOperationException;
 import net.thenextlvl.worlds.WorldRegistry;
@@ -137,7 +138,7 @@ public class PaperLevelView {
         final var value = keyValue(relative, lenient);
         if (!value.matches("[a-z0-9_\\-./]+")) return Optional.empty();
 
-        return Optional.of(Key.key(namespace, value));
+        return Optional.of(Key.key(namespace, value)).filter(PaperLevelView::isValidLevelKey);
     }
 
     private static String keyValue(final Path path, final boolean lenient) {
@@ -242,23 +243,57 @@ public class PaperLevelView {
         }
 
         while (usedValues.contains(candidate)) {
-            candidate = baseValue + "_" + suffix++;
+            candidate = baseValue + "_" + suffix;
+            suffix++;
         }
 
         return candidate;
     }
 
     public static @Subst("pattern") String createKey(final String name) {
-        return name.toLowerCase()
+        final var value = name.toLowerCase()
                 .replaceAll("[^a-z0-9_\\-./ ]+", "")
                 .replace(" ", "_");
+        final var joiner = new StringJoiner("/");
+        for (final var segment : value.split("/")) {
+            final var trimmed = segment.replaceAll("\\.+$", "");
+            if (isValidPathSegment(trimmed)) joiner.add(trimmed);
+        }
+        return joiner.toString();
+    }
+
+    private static final Pattern RESERVED_SEGMENT = Pattern.compile(
+            "(?:clock\\$|con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\\..*)?", Pattern.CASE_INSENSITIVE
+    );
+
+    /**
+     * Checks whether the given key can be resolved to a level directory.
+     * <p>
+     * Minecraft rejects identifiers whose namespace or path contain empty, {@code .} or {@code ..}
+     * segments, leading/trailing slashes or reserved file names when resolving them against a folder.
+     *
+     * @param key the key to check
+     * @return whether the key can safely be used as a level key
+     */
+    public static boolean isValidLevelKey(final Key key) {
+        if (!isValidPathSegment(key.namespace())) return false;
+        if (key.value().startsWith("/") || key.value().endsWith("/")) return false;
+        for (final var segment : key.value().split("/", -1)) {
+            if (!isValidPathSegment(segment)) return false;
+        }
+        return true;
+    }
+
+    private static boolean isValidPathSegment(final String segment) {
+        return !segment.isEmpty() && !"..".equals(segment) && !segment.endsWith(".")
+                && !RESERVED_SEGMENT.matcher(segment).matches();
     }
 
     public void regenerate(final Path level, final long seed) {
         final var data = level.resolve("data");
         final var minecraft = data.resolve("minecraft");
         delete(minecraft.resolve("raids.dat"));
-        replaceSeed(minecraft.resolve("world_gen_settings.dat"), seed);
+        replaceOptions(minecraft.resolve("world_gen_settings.dat"), options -> options.put("seed", seed));
         delete(level.resolve("entities"));
         delete(level.resolve("poi"));
         delete(level.resolve("region"));
@@ -340,19 +375,47 @@ public class PaperLevelView {
         }
     }
 
-    private void replaceSeed(final Path path, final long seed) {
+    /**
+     * Copies the generator settings of the source world, so a non-full clone generates the same terrain,
+     * unless the generator type was explicitly overridden or the level data should be ignored.
+     */
+    private CompletableFuture<@Nullable Void> copyGeneratorSettings(final World world, final Level.Builder builder, final Level clone) {
+        if (builder.generatorType().isPresent() || clone.ignoreLevelData())
+            return CompletableFuture.completedFuture(null);
+        final var source = world.getWorldPath().resolve("data/minecraft/world_gen_settings.dat");
+        final var target = clone.getDirectory().resolve("data/minecraft/world_gen_settings.dat");
+        return saveAsync(world, false).thenRun(() -> {
+            if (!Files.isRegularFile(source)) return;
+            try {
+                Files.createDirectories(target.getParent());
+                Files.copy(source, target);
+                replaceOptions(target, options -> options
+                        .put("seed", clone.getSeed())
+                        .put("generate_structures", clone.hasStructures())
+                        .put("bonus_chest", clone.hasBonusChest()));
+            } catch (final IOException e) {
+                throw new WorldOperationException(
+                        WorldOperationException.Reason.BACKUP_WRITE_FAILED, e
+                ).key(clone.key()).path(clone.getDirectory());
+            }
+        });
+    }
+
+    /**
+     * Replaces world options, such as the seed, in a {@code world_gen_settings.dat} file.
+     */
+    private void replaceOptions(final Path path, final Consumer<CompoundTag.Builder> options) {
         if (!Files.isRegularFile(path)) return;
         try (final var input = NBTInputStream.create(path)) {
             final var root = input.readTag();
-            final var data = root.getAsCompound("data").toBuilder()
-                    .put("seed", seed)
-                    .build();
-            final var updated = root.toBuilder().put("data", data).build();
+            final var data = root.getAsCompound("data").toBuilder();
+            options.accept(data);
+            final var updated = root.toBuilder().put("data", data.build()).build();
             try (final var output = NBTOutputStream.create(path)) {
                 output.writeTag(null, updated);
             }
         } catch (final IOException | RuntimeException e) {
-            plugin.getComponentLogger().warn("Failed to replace seed in {}", path, e);
+            plugin.getComponentLogger().warn("Failed to replace world options in {}", path, e);
         }
     }
 
@@ -389,17 +452,17 @@ public class PaperLevelView {
 
         return full ? saveAsync(world, true).thenCompose(ignored -> {
             try {
-                copyDirectory(world.getWorldPath(), clone.getDirectory(), event.getFileFilter());
+                copyDirectory(world.getWorldPath(), clone.getDirectory(), event.getFileFilter(), false);
                 return clone.create();
             } catch (final IOException e) {
                 return CompletableFuture.failedFuture(new WorldOperationException(
                         WorldOperationException.Reason.BACKUP_WRITE_FAILED, e
                 ).key(clone.key()).path(clone.getDirectory()));
             }
-        }) : clone.create();
+        }) : copyGeneratorSettings(world, levelBuilder, clone).thenCompose(ignored -> clone.create());
     }
 
-    public void copyDirectory(final Path source, final Path destination, @Nullable final BiPredicate<Path, BasicFileAttributes> filter) throws IOException {
+    public void copyDirectory(final Path source, final Path destination, @Nullable final BiPredicate<Path, BasicFileAttributes> filter, final boolean keepMetadata) throws IOException {
         Files.walkFileTree(source, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(final Path path, final BasicFileAttributes attributes) throws IOException {
@@ -410,7 +473,7 @@ public class PaperLevelView {
 
             @Override
             public FileVisitResult visitFile(final Path path, final BasicFileAttributes attributes) throws IOException {
-                if (SKIP_FILES.contains(path.getFileName().toString())) return FileVisitResult.CONTINUE;
+                if (!keepMetadata && SKIP_FILES.contains(path.getFileName().toString())) return FileVisitResult.CONTINUE;
                 if (filter != null && !filter.test(path, attributes)) return FileVisitResult.CONTINUE;
                 Files.copy(path, destination.resolve(source.relativize(path)));
                 return FileVisitResult.CONTINUE;

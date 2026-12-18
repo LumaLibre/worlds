@@ -4,9 +4,12 @@ import ca.spottedleaf.moonrise.common.util.TickThread;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.mojang.serialization.JsonOps;
 import io.papermc.paper.FeatureHooks;
 import io.papermc.paper.math.Rotation;
+import io.papermc.paper.world.flag.PaperFeatureFlagProviderImpl;
 import io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader;
 import io.papermc.paper.world.PaperWorldLoader;
 import io.papermc.paper.world.migration.WorldFolderMigration;
@@ -48,6 +51,7 @@ import net.minecraft.world.level.levelgen.WorldDimensions;
 import net.minecraft.world.level.levelgen.WorldGenSettings;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.feature.EndPlatformFeature;
+import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
 import net.minecraft.world.level.storage.LevelDataAndDimensions;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.storage.LevelStorageSource;
@@ -58,8 +62,10 @@ import net.thenextlvl.worlds.Level;
 import net.thenextlvl.worlds.WorldOperationException;
 import net.thenextlvl.worlds.event.WorldFolderMigrateEvent;
 import net.thenextlvl.worlds.generator.GeneratorType;
+import net.thenextlvl.worlds.preset.Preset;
 import net.thenextlvl.worlds.versions.PluginAccess;
 import net.thenextlvl.worlds.versions.VersionHandler;
+import org.bukkit.FeatureFlag;
 import org.bukkit.Location;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
@@ -83,6 +89,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Stream;
 
@@ -482,18 +489,38 @@ public final class SimpleVersionHandler extends VersionHandler {
         final var generator = handle.getChunkSource().getGenerator();
         return switch (generator) {
             case final DebugLevelSource debugLevelSource -> GeneratorType.DEBUG;
-            case final FlatLevelSource flatLevelSource -> GeneratorType.FLAT;
+            case final FlatLevelSource flatLevelSource -> getFlatGeneratorType(handle, flatLevelSource);
             case final NoiseBasedChunkGenerator noiseGenerator -> {
                 if (noiseGenerator.stable(NoiseGeneratorSettings.LARGE_BIOMES))
                     yield GeneratorType.LARGE_BIOMES;
                 if (noiseGenerator.stable(NoiseGeneratorSettings.AMPLIFIED))
                     yield GeneratorType.AMPLIFIED;
-                if (noiseGenerator.getBiomeSource() instanceof FixedBiomeSource)
-                    yield GeneratorType.SINGLE_BIOME;
+                if (noiseGenerator.getBiomeSource() instanceof final FixedBiomeSource fixedBiomeSource)
+                    yield getSingleBiomeGeneratorType(fixedBiomeSource);
                 yield GeneratorType.NORMAL;
             }
             default -> GeneratorType.NORMAL;
         };
+    }
+
+    private GeneratorType getFlatGeneratorType(final ServerLevel level, final FlatLevelSource source) {
+        try {
+            final var ops = level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
+            return FlatLevelGeneratorSettings.CODEC.encodeStart(ops, source.settings()).result()
+                    .filter(JsonElement::isJsonObject)
+                    .map(json -> Preset.fromJson(json.getAsJsonObject()))
+                    .<GeneratorType>map(GeneratorType.FLAT::with)
+                    .orElse(GeneratorType.FLAT);
+        } catch (final RuntimeException e) {
+            return GeneratorType.FLAT;
+        }
+    }
+
+    private GeneratorType getSingleBiomeGeneratorType(final FixedBiomeSource source) {
+        return source.possibleBiomes().stream().findFirst()
+                .flatMap(Holder::unwrapKey)
+                .<GeneratorType>map(key -> GeneratorType.SINGLE_BIOME.with(fromIdentifier(key.identifier())))
+                .orElse(GeneratorType.SINGLE_BIOME);
     }
 
     @Override
@@ -510,6 +537,11 @@ public final class SimpleVersionHandler extends VersionHandler {
         final var handle = ((CraftWorld) world).getHandle();
         final var identifier = handle.getTypeKey().identifier();
         return new Dimension(fromIdentifier(identifier));
+    }
+
+    @Override
+    public Set<FeatureFlag> getEnabledFeatures() {
+        return PaperFeatureFlagProviderImpl.fromNms(MinecraftServer.getServer().getWorldData().enabledFeatures());
     }
 
     @Override

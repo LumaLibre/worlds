@@ -4,9 +4,11 @@ import ca.spottedleaf.moonrise.common.util.TickThread;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.gson.JsonElement;
 import com.mojang.serialization.JsonOps;
 import io.papermc.paper.FeatureHooks;
 import io.papermc.paper.math.Rotation;
+import io.papermc.paper.world.flag.PaperFeatureFlagProviderImpl;
 import io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader;
 import io.papermc.paper.world.PaperWorldLoader;
 import io.papermc.paper.world.migration.WorldFolderMigration;
@@ -60,8 +62,10 @@ import net.thenextlvl.worlds.Level;
 import net.thenextlvl.worlds.WorldOperationException;
 import net.thenextlvl.worlds.event.WorldFolderMigrateEvent;
 import net.thenextlvl.worlds.generator.GeneratorType;
+import net.thenextlvl.worlds.preset.Preset;
 import net.thenextlvl.worlds.versions.PluginAccess;
 import net.thenextlvl.worlds.versions.VersionHandler;
+import org.bukkit.FeatureFlag;
 import org.bukkit.Location;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
@@ -85,6 +89,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Stream;
 
@@ -222,7 +227,7 @@ public final class SimpleVersionHandler extends VersionHandler {
         final ResourceKey<net.minecraft.world.level.Level> dimensionKey = Registries.levelStemToLevel(resourceKey);
         final WorldLoader.DataLoadContext context = console.worldLoaderContext;
         final RegistryAccess.Frozen registryAccess = console.registryAccess();
-        Registry<LevelStem> levelStemRegistry = registryAccess.lookupOrThrow(Registries.LEVEL_STEM);
+        final Registry<LevelStem> levelStemRegistry = registryAccess.lookupOrThrow(Registries.LEVEL_STEM);
         final LevelStem configuredStem = levelStemRegistry.getValue(actualDimension);
         if (configuredStem == null) {
             return CompletableFuture.failedFuture(new WorldOperationException(
@@ -268,7 +273,6 @@ public final class SimpleVersionHandler extends VersionHandler {
                 : LevelStorageSource.readExistingSavedData(console.storageSource, dimensionKey, registryAccess, WorldGenSettings.TYPE)
                 .result()
                 .orElse(null);
-        RegistryAccess contextRegistryAccess = registryAccess;
         if (worldGenSettings == null) {
             final WorldOptions worldOptions = new WorldOptions(level.getSeed(), level.hasStructures(), level.hasBonusChest());
 
@@ -283,12 +287,18 @@ public final class SimpleVersionHandler extends VersionHandler {
             // Worlds end
             final var levelType = getGeneratorTypeName(level.getGeneratorType()).asString(); // Worlds - get actual level type name
             final DedicatedServerProperties.WorldDimensionData properties = new DedicatedServerProperties.WorldDimensionData(generatorSettings, levelType);
-            WorldDimensions worldDimensions = properties.create(registryAccess);
+            final WorldDimensions presetDimensions = properties.create(context.datapackWorldgen());
+            
+            // Worlds start - create and replace generators and biome sources
+            WorldDimensions worldDimensions = new WorldDimensions(presetDimensions.bake(
+                    context.datapackDimensions().lookupOrThrow(Registries.LEVEL_STEM)
+            ).dimensions());
 
-            // Worlds start - replace generators and biome source
-            if (level.getGeneratorType().is(GeneratorType.FLAT) || level.getGeneratorType().is(GeneratorType.DEBUG)) {
-                worldDimensions = replaceGenerator(LevelStem.NETHER, registryAccess, worldDimensions.dimensions(), worldDimensions.overworld());
-                worldDimensions = replaceGenerator(LevelStem.END, registryAccess, worldDimensions.dimensions(), worldDimensions.overworld());
+            if (generatorType.is(GeneratorType.FLAT) || generatorType.is(GeneratorType.DEBUG)) {
+                final var generator = presetDimensions.overworld();
+                worldDimensions = replaceGenerator(LevelStem.OVERWORLD, registryAccess, worldDimensions.dimensions(), generator);
+                worldDimensions = replaceGenerator(LevelStem.NETHER, registryAccess, worldDimensions.dimensions(), generator);
+                worldDimensions = replaceGenerator(LevelStem.END, registryAccess, worldDimensions.dimensions(), generator);
             }
 
             if (generatorType instanceof final GeneratorType.SingleBiome singleBiome) {
@@ -296,15 +306,13 @@ public final class SimpleVersionHandler extends VersionHandler {
             }
             // Worlds end
 
-            final WorldDimensions.Complete complete = worldDimensions.bake(levelStemRegistry);
-            if (complete.dimensions().getValue(actualDimension) == null) {
+            if (worldDimensions.get(actualDimension).isEmpty()) {
                 return CompletableFuture.failedFuture(new WorldOperationException(
                         WorldOperationException.Reason.MISSING_LEVEL_STEM
                 )); // Worlds - complete exceptionally
             }
 
             worldGenSettings = new WorldGenSettings(worldOptions, worldDimensions);
-            contextRegistryAccess = complete.dimensionsRegistryAccess();
             loadedWorldData.levelOverrides().setHardcore(level.isHardcore());
             loadedWorldData = new PaperWorldLoader.LoadedWorldData(
                     loadedWorldData.bukkitName(),
@@ -323,10 +331,8 @@ public final class SimpleVersionHandler extends VersionHandler {
 
         final WorldGenSettings genSettingsFinal = worldGenSettings;
 
-        levelStemRegistry = contextRegistryAccess.lookupOrThrow(Registries.LEVEL_STEM);
-
         if (console.options.has("forceUpgrade")) {
-            Main.forceUpgrade(console.storageSource, DataFixers.getDataFixer(), console.options.has("eraseCache"), () -> true, contextRegistryAccess, console.options.has("recreateRegionFiles"));
+            Main.forceUpgrade(console.storageSource, DataFixers.getDataFixer(), console.options.has("eraseCache"), () -> true, registryAccess, console.options.has("recreateRegionFiles"));
         }
 
         final long biomeZoomSeed = BiomeManager.obfuscateSeed(genSettingsFinal.options().seed());
@@ -342,7 +348,17 @@ public final class SimpleVersionHandler extends VersionHandler {
 
         final var environment = toEnvironment(level.getDimension()); // Worlds - get environment from dimension
 
-        final WorldInfo worldInfo = new CraftWorldInfo(loadedWorldData.bukkitName(), CraftNamespacedKey.fromMinecraft(dimensionKey.identifier()), genSettingsFinal.options().seed(), primaryLevelData.enabledFeatures(), environment, customStem.type().value(), customStem.generator(), registryAccess, loadedWorldData.uuid());
+        final WorldInfo worldInfo = new CraftWorldInfo(
+                loadedWorldData.bukkitName(),
+                CraftNamespacedKey.fromMinecraft(dimensionKey.identifier()),
+                genSettingsFinal.options().seed(),
+                primaryLevelData.enabledFeatures(),
+                environment,
+                customStem.type().value(),
+                customStem.generator(),
+                registryAccess,
+                loadedWorldData.uuid()
+        );
         if (biomeProvider == null && chunkGenerator != null) {
             biomeProvider = chunkGenerator.getDefaultBiomeProvider(worldInfo);
         }
@@ -491,18 +507,38 @@ public final class SimpleVersionHandler extends VersionHandler {
         final var generator = handle.getChunkSource().getGenerator();
         return switch (generator) {
             case final DebugLevelSource debugLevelSource -> GeneratorType.DEBUG;
-            case final FlatLevelSource flatLevelSource -> GeneratorType.FLAT;
+            case final FlatLevelSource flatLevelSource -> getFlatGeneratorType(handle, flatLevelSource);
             case final NoiseBasedChunkGenerator noiseGenerator -> {
                 if (noiseGenerator.stable(NoiseGeneratorSettings.LARGE_BIOMES))
                     yield GeneratorType.LARGE_BIOMES;
                 if (noiseGenerator.stable(NoiseGeneratorSettings.AMPLIFIED))
                     yield GeneratorType.AMPLIFIED;
-                if (noiseGenerator.getBiomeSource() instanceof FixedBiomeSource)
-                    yield GeneratorType.SINGLE_BIOME;
+                if (noiseGenerator.getBiomeSource() instanceof final FixedBiomeSource fixedBiomeSource)
+                    yield getSingleBiomeGeneratorType(fixedBiomeSource);
                 yield GeneratorType.NORMAL;
             }
             default -> GeneratorType.NORMAL;
         };
+    }
+
+    private GeneratorType getFlatGeneratorType(final ServerLevel level, final FlatLevelSource source) {
+        try {
+            final var ops = level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
+            return FlatLevelGeneratorSettings.CODEC.encodeStart(ops, source.settings()).result()
+                    .filter(JsonElement::isJsonObject)
+                    .map(json -> Preset.fromJson(json.getAsJsonObject()))
+                    .<GeneratorType>map(GeneratorType.FLAT::with)
+                    .orElse(GeneratorType.FLAT);
+        } catch (final RuntimeException e) {
+            return GeneratorType.FLAT;
+        }
+    }
+
+    private GeneratorType getSingleBiomeGeneratorType(final FixedBiomeSource source) {
+        return source.possibleBiomes().stream().findFirst()
+                .flatMap(Holder::unwrapKey)
+                .<GeneratorType>map(key -> GeneratorType.SINGLE_BIOME.with(fromIdentifier(key.identifier())))
+                .orElse(GeneratorType.SINGLE_BIOME);
     }
 
     @Override
@@ -519,6 +555,11 @@ public final class SimpleVersionHandler extends VersionHandler {
         final var handle = ((CraftWorld) world).getHandle();
         final var identifier = handle.getTypeKey().identifier();
         return new Dimension(fromIdentifier(identifier));
+    }
+
+    @Override
+    public Set<FeatureFlag> getEnabledFeatures() {
+        return PaperFeatureFlagProviderImpl.fromNms(MinecraftServer.getServer().getWorldData().enabledFeatures());
     }
 
     @Override
