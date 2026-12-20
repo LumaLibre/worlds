@@ -3,5 +3,5 @@ repositories {
 }
 
 dependencies {
-    paperweight.devBundle("io.canvasmc.canvas", "26.4.+")
+    paperweight.devBundle("io.canvasmc.canvas", "26.4.1.+")
 }
