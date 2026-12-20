@@ -1,3 +1,7 @@
+repositories {
+    maven("https://maven.canvasmc.io/releases/")
+}
+
 dependencies {
-    paperweight.paperDevBundle("26.4.+")
+    paperweight.devBundle("io.canvasmc.canvas", "26.4.+")
 }
